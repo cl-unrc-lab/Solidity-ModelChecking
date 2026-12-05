@@ -23,7 +23,7 @@ contract Returns {
 
     // 3. Un retorno con nombre, sin return (se devuelve al llegar al final)
     function unoConNombre(uint base, uint fee) public pure returns (uint suma) {
-        suma = base + fee;
+        suma = suma + fee;
     }
 
     // 4. Un retorno con nombre que nunca se asigna (debe devolver 0)

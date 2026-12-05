@@ -7,11 +7,10 @@ Idea general:
   texto de los hijos ya está listo (en un memo) cuando se traduce el padre.
 - Fase 3 (print): ensamblar contratos y funciones en el buffer de cada archivo.
 """
+
 from __future__ import annotations
 
 from collections import defaultdict
-from os import error
-from os.path import join
 from pathlib import Path
 from typing import Dict, List
 
@@ -19,7 +18,7 @@ import wake.ir as ir
 from wake.printers import Printer, printer
 
 INDENT = "  "
-
+PLACEHOLDER = "<<_>>"
 # Tipo de Solidity -> tipo de C.
 TYPE_MAP = {
     "bool": "bool",
@@ -46,7 +45,7 @@ def depth_of(node) -> int:
     d = 0
     while node.parent is not None:
         node = node.parent
-        d += 1 
+        d += 1
     return d
 
 
@@ -58,15 +57,17 @@ class SolidityToCPrinter(Printer):
         #  - _pending: lista de sentencias y expresiones registradas
         #  - _contracts: lista de contratos visitados
         #  - _functions: funciones agrupadas por contrato (clave: id del contrato)
+        #  - _functions_sol_c: nombre correspondiente entre sol y traducción de c
+        #  - _functions_definition: funciones que ya fueron definidas con anterioridad y debe concretarse declaracion
         #  - _memo: resultado de traducir cada nodo, clave id(nodo);
         #           expresiones -> str, sentencias -> List[str]
         self._code = defaultdict(list)
-        self._pending : List = []
-        self._contracts : List[ir.ContractDefinition] = []
-        self._functions : Dict[int, List[ir.FunctionDefinition]] = defaultdict(list)
-        self._functions_sol_c : Dict[str, str] = {}
-        self._functions_definition : List = []
-        self._memo : Dict[int, object] = {}
+        self._pending: List = []
+        self._contracts: List[ir.ContractDefinition] = []
+        self._functions: Dict[int, List[ir.FunctionDefinition]] = defaultdict(list)
+        self._functions_sol_c: Dict[str, str] = {}
+        self._functions_definition: List = []
+        self._memo: Dict[int, object] = {}
 
     # ------------------------------------------------------------------
     # Fase 1: visit_* (solo registran)
@@ -79,7 +80,7 @@ class SolidityToCPrinter(Printer):
 
     def visit_contract_definition(self, node: ir.ContractDefinition):
         # Registra el contrato en _contracts.
-        self._contracts.append(node)    
+        self._contracts.append(node)
 
     def visit_function_definition(self, node: ir.FunctionDefinition):
         # Registra la función bajo su contrato (node.parent) si ese padre es un
@@ -93,7 +94,9 @@ class SolidityToCPrinter(Printer):
     def visit_block(self, node: ir.Block):
         self._pending.append(node)
 
-    def visit_variable_declaration_statement(self, node: ir.VariableDeclarationStatement):
+    def visit_variable_declaration_statement(
+        self, node: ir.VariableDeclarationStatement
+    ):
         self._pending.append(node)
 
     def visit_expression_statement(self, node: ir.ExpressionStatement):
@@ -112,6 +115,9 @@ class SolidityToCPrinter(Printer):
         self._pending.append(node)
 
     def visit_for_statement(self, node: ir.ForStatement):
+        self._pending.append(node)
+
+    def visit_placeholder_statement(self, node: ir.PlaceholderStatement):
         self._pending.append(node)
 
     def visit_break(self, node: ir.Break):
@@ -144,11 +150,15 @@ class SolidityToCPrinter(Printer):
     # Funciones auxiliares que manipulan el código ya traducido
 
     def _txt(self, node) -> str:
-        return self._memo.get(id(node), f"/* TODO expr {type(node).__name__}: {node.source} */")
+        return self._memo.get(
+            id(node), f"/* TODO expr {type(node).__name__}: {node.source} */"
+        )
 
     def _lines(self, node) -> List[str]:
-        return self._memo.get(id(node), [f"/* TODO stmt {type(node).__name__}: {node.source} */"])
- 
+        return self._memo.get(
+            id(node), [f"/* TODO stmt {type(node).__name__}: {node.source} */"]
+        )
+
     def _decl(self, v: ir.VariableDeclaration) -> str:
         return f"{c_type(v.type_string)} {v.name}"
 
@@ -160,9 +170,56 @@ class SolidityToCPrinter(Printer):
         return None
 
     def _enclosing_function(self, node):
-        while node is not None and not isinstance(node, ir.FunctionDefinition):
+        # Función O modificador que contiene al nodo (None si no hay ninguno)
+        while node is not None and not isinstance(
+            node, (ir.FunctionDefinition, ir.ModifierDefinition)
+        ):
             node = node.parent
         return node
+
+    def _c_ret_type(self, node: ir.FunctionDefinition) -> str:
+        rets = node.return_parameters.parameters
+        if len(rets) == 0:
+            return "void"
+        if len(rets) == 1:
+            return c_type(rets[0].type_string)
+        return f"ret_{node.parent.name}_{node.name}"
+
+    def _zero(self, node: ir.FunctionDefinition) -> str:
+        n = len(node.return_parameters.parameters)
+        if n == 1:
+            return "0"
+        if n >= 2:
+            return "{0}"
+        return ""  # void: no hay valor
+
+    def _modifier_invocations(self, node: ir.FunctionDefinition) -> list:
+        # Solo modificadores reales (no constructores base)
+        return [
+            m
+            for m in node.modifiers
+            if m.kind == ir.enums.ModifierInvocationKind.MODIFIER_INVOCATION
+        ]
+
+    def _has_modifier(self, node: ir.FunctionDefinition) -> bool:
+        return len(self._modifier_invocations(node)) > 0
+
+    def _modifier_def(self, inv: ir.ModifierInvocation):
+        d = inv.modifier_name.referenced_declaration
+        return d if isinstance(d, ir.ModifierDefinition) else None
+
+    def _mod_param_name(self, mod_name: str, param_name: str) -> str:
+        return f"_mod_{mod_name}_{param_name}"
+
+    def _param_decl(self, p: ir.VariableDeclaration, i: int) -> str:
+        return f"{c_type(p.type_string)} {p.name or f'_p{i}'}"
+
+    def _header(self, node: ir.FunctionDefinition, c_name: str) -> str:
+        contract = node.parent
+        params = [f"{contract.name} *self"] + [
+            self._param_decl(p, i) for i, p in enumerate(node.parameters.parameters)
+        ]
+        return f"{self._c_ret_type(node)} {c_name}({', '.join(params)})"
 
     def _always_returns(self, node) -> bool:
         if isinstance(node, ir.Return):
@@ -201,7 +258,7 @@ class SolidityToCPrinter(Printer):
                 if src is None:
                     continue
                 if t is None:
-                    body.append(f"(void)({self._txt(src)});")   # se evalúa, no se guarda
+                    body.append(f"(void)({self._txt(src)});")  # se evalúa, no se guarda
                 else:
                     body.append(f"{c_type(t[1])} _t{i} = {self._txt(src)};")
             for i, t in enumerate(targets):
@@ -226,8 +283,8 @@ class SolidityToCPrinter(Printer):
             if len(rets) < 2 or len(rets) != len(targets):
                 return [f"/* TODO tupla: cantidad de retornos no coincide: {source} */"]
 
-            fname = f"{fn.parent.name}_{fn.name}"      # igual que en _tr_FunctionDefinition
-            ret_type = f"ret_{fname}"
+            fname = f"{fn.parent.name}_{fn.name}"  # igual que en _tr_FunctionDefinition
+            ret_type = self._c_ret_type(fn)
             args = ", ".join(["self"] + [self._txt(a) for a in rgt.arguments])
 
             body = [f"{ret_type} _r = {fname}({args});"]
@@ -239,22 +296,31 @@ class SolidityToCPrinter(Printer):
         return [f"/* TODO tupla: {source} */"]
 
     # Traducción de expresiones, sentencias y definiciones
-    # Se traduce todo lo que queda pendiente, ya sea en pending, contracts o functions 
+    # Se traduce todo lo que queda pendiente, ya sea en pending, contracts o functions
     def _tr_Literal(self, node: ir.Literal) -> str:
-        if node.value is not None:
-            return node.value
+        return node.source
 
     def _tr_Identifier(self, node: ir.Identifier) -> str:
         ref = node.referenced_declaration
         if isinstance(ref, ir.VariableDeclaration):
             if ref.is_state_variable:
                 return f"self->{node.name}"
+            # Parámetro de modificador -> nombre con prefijo (único por modificador)
+            plist = ref.parent
+            owner = plist.parent if plist is not None else None
+            if isinstance(plist, ir.ParameterList) and isinstance(
+                owner, ir.ModifierDefinition
+            ):
+                return self._mod_param_name(owner.name, ref.name)
             fn = self._return_owner(ref)
             if fn is not None and len(fn.return_parameters.parameters) >= 2:
                 return f"_ret.{node.name}"
         elif isinstance(ref, ir.FunctionDefinition):
-            return self._functions_sol_c[node.name]
+            return self._functions_sol_c.get(node.name, node.name)
         return node.name
+
+    def _tr_PlaceholderStatement(self, node: ir.PlaceholderStatement) -> List[str]:
+        return [PLACEHOLDER]
 
     def _tr_Assignment(self, node: ir.Assignment) -> str:
         # Detectar asignación de tuplas: (a, b) = ...
@@ -264,7 +330,9 @@ class SolidityToCPrinter(Printer):
         if isinstance(left, ir.TupleExpression):
             # Una asignación de tupla produce varias líneas: la resuelve la sentencia
             # (_tr_ExpressionStatement), no la expresión.
-            return f"/* TODO asignación de tupla fuera de una sentencia: {node.source} */"
+            return (
+                f"/* TODO asignación de tupla fuera de una sentencia: {node.source} */"
+            )
 
         l_txt = self._txt(left)
         r_txt = self._txt(right)
@@ -273,18 +341,21 @@ class SolidityToCPrinter(Printer):
     def _tr_FunctionCall(self, node: ir.FunctionCall) -> str:
         match node.kind:
             case ir.enums.FunctionCallKind.FUNCTION_CALL:
-                args = ", ".join(self._txt(a) for a in node.arguments if a is not None)
+                # TODO: Tomar el caso en que la llamada a la funcion no sea dentro de una funcion
+                args = "self, " + ", ".join(
+                    self._txt(a) for a in node.arguments if a is not None
+                )
                 return f"{self._txt(node.expression)}({args})"
             case _:
                 return "TODO"
 
     def _tr_TupleExpression(self, node: ir.TupleExpression) -> str:
-        if node.is_inline_array:                       # [1, 2, 3]
-                items = ", ".join(self._txt(c) for c in node.components)
-                return f"{{{items}}}"
-        if len(node.components) == 1:                  # (a + b)
+        if node.is_inline_array:  # [1, 2, 3]
+            items = ", ".join(self._txt(c) for c in node.components)
+            return f"{{{items}}}"
+        if len(node.components) == 1:  # (a + b)
             return f"({self._txt(node.components[0])})"
-        return f"/* TODO tupla: {node.source} */"   # 2+ componentes: lo interpreta la sentencia
+        return f"/* TODO tupla: {node.source} */"  # 2+: lo interpreta la sentencia
 
     def _tr_BinaryOperation(self, node: ir.BinaryOperation) -> str:
         left = self._txt(node.left_expression)
@@ -306,11 +377,15 @@ class SolidityToCPrinter(Printer):
 
     def _tr_ExpressionStatement(self, node: ir.ExpressionStatement) -> List[str]:
         expr = node.expression
-        if isinstance(expr, ir.Assignment) and isinstance(expr.left_expression, ir.TupleExpression):
+        if isinstance(expr, ir.Assignment) and isinstance(
+            expr.left_expression, ir.TupleExpression
+        ):
             return self._tuple_assign(expr)
         return [f"{self._txt(expr)};"]
 
-    def _tr_VariableDeclarationStatement(self, node: ir.VariableDeclarationStatement) -> List[str]:
+    def _tr_VariableDeclarationStatement(
+        self, node: ir.VariableDeclarationStatement
+    ) -> List[str]:
         decls = [d for d in node.declarations if d is not None]
         if len(node.declarations) == 1 and decls:
             line = self._decl(decls[0])
@@ -321,27 +396,34 @@ class SolidityToCPrinter(Printer):
         # reparto va en un bloque { } aparte, que solo aísla los temporales.
         out = [f"{self._decl(d)};" for d in decls]
         if node.initial_value is not None:
-            targets = [None if d is None else (d.name, d.type_string) for d in node.declarations]
+            targets = [
+                None if d is None else (d.name, d.type_string)
+                for d in node.declarations
+            ]
             out += self._tuple_distribute(targets, node.initial_value, node.source)
         return out
 
     def _tr_Return(self, node: ir.Return) -> List[str]:
         fn = self._enclosing_function(node)
+        if not isinstance(fn, ir.FunctionDefinition):
+            # return dentro de un modificador (o fuera de todo): pendiente
+            return [f"/* TODO return dentro de un modificador: {node.source} */"]
+
         rets = fn.return_parameters.parameters
-        ret_type = f"ret_{fn.parent.name}_{fn.name}"
+        ret_type = self._c_ret_type(fn)
 
         if len(rets) == 0:
             return ["return;"]
 
-        if node.expression is None:                      # "return;"
+        if node.expression is None:  # "return;"
             if len(rets) >= 2:
                 return ["return _ret;"]
             return [f"return {rets[0].name or '0'};"]
 
-        if len(rets) == 1:                               # "return x;"
+        if len(rets) == 1:  # "return x;"
             return [f"return {self._txt(node.expression)};"]
 
-        exprs = node.expression.components               # "return (a, b);"
+        exprs = node.expression.components  # "return (a, b);"
         fields = ", ".join(
             f".{self._ret_name(r, i)} = {self._txt(e)}"
             for i, (r, e) in enumerate(zip(rets, exprs))
@@ -403,7 +485,7 @@ class SolidityToCPrinter(Printer):
         out += [f"{INDENT}{self._decl(v)};" for v in node.declared_variables]
         out.append(f"}} {node.name};\n")
         return out
- 
+
     def _ret_name(self, r: ir.VariableDeclaration, i: int) -> str:
         return r.name if r.name else f"_{i}"
 
@@ -414,34 +496,33 @@ class SolidityToCPrinter(Printer):
         if not isinstance(contract, ir.ContractDefinition):
             return []
 
-        fname = f"{contract.name}_{node.name}"
+        public_name = f"{contract.name}_{node.name}"
+        if not self._has_modifier(node):
+            return self._build_body(node, public_name)
 
+        body_name = f"{public_name}_body"
+        return self._build_body(node, body_name) + self._build_wrapper(
+            node, public_name, body_name
+        )
+
+    def _build_body(self, node: ir.FunctionDefinition, c_name: str) -> List[str]:
         rets = node.return_parameters.parameters
-        out: List[str] = []
+        ret_type = self._c_ret_type(node)
+        out: List[str] = [f"{self._header(node, c_name)} {{"]
 
-        if len(rets) == 0:
-            ret_type = "void"
-        elif len(rets) == 1:
-            ret_type = c_type(rets[0].type_string)
-        else:
-            ret_type = f"ret_{fname}"
-        params = [f"{contract.name} *self"] + [self._decl(p) for p in node.parameters.parameters]
-        out.append(f"{ret_type} {fname}({', '.join(params)}) {{")
-        
         # Prólogo: retornos con nombre = locales con valor por defecto
         if len(rets) == 1 and rets[0].name:
-            out.append(f"{INDENT}{ret_type} {rets[0].name} = 0;")
+            out.append(f"{INDENT}{ret_type} {rets[0].name} = {self._zero(node)};")
         elif len(rets) >= 2:
-            out.append(f"{INDENT}{ret_type} _ret = {{0}};")
+            out.append(f"{INDENT}{ret_type} _ret = {self._zero(node)};")
 
         if node.implemented and node.body is not None:
             out += [INDENT + l for l in self._lines(node.body)]
             falls_through = not self._always_returns(node.body)
         else:
-            falls_through = True 
+            falls_through = True
 
         # Epílogo: si el cuerpo termina sin return, se devuelve lo acumulado
-
         if falls_through:
             if len(rets) == 1 and rets[0].name:
                 out.append(f"{INDENT}return {rets[0].name};")
@@ -451,31 +532,90 @@ class SolidityToCPrinter(Printer):
         out.append("}\n")
         return out
 
+    def _build_wrapper(
+        self, node: ir.FunctionDefinition, public_name: str, body_name: str
+    ) -> List[str]:
+        is_void = len(node.return_parameters.parameters) == 0
+
+        fwd = ["self"] + [
+            p.name or f"_p{i}" for i, p in enumerate(node.parameters.parameters)
+        ]
+        call = f"{body_name}({', '.join(fwd)})"
+        current: List[str] = [f"{call};" if is_void else f"_res = {call};"]
+
+        # De atrás hacia adelante: el último modificador envuelve al cuerpo,
+        # el penúltimo envuelve al anterior, etc.
+        for inv in reversed(self._modifier_invocations(node)):
+            mdef = self._modifier_def(inv)
+            if mdef is None:
+                current = [
+                    f"/* TODO modificador no resuelto: {inv.source} */"
+                ] + current
+                continue
+
+            # Parámetros del modificador = locales, evaluados al entrar (posicional).
+            # inv.arguments es Optional: sin paréntesis (onlyOwner) puede ser None.
+            args = inv.arguments or ()
+            prelude = [
+                f"{c_type(p.type_string)} {self._mod_param_name(mdef.name, p.name)} = {self._txt(a)};"
+                for p, a in zip(mdef.parameters.parameters, args)
+            ]
+
+            # Sustituir cada marcador por lo construido hasta ahora, en su propio { }
+            # (si no hay marcador, el cuerpo no se ejecuta: no es un error)
+            mod_lines: List[str] = []
+            body_lines = self._lines(mdef.body) if mdef.body is not None else []
+            for line in body_lines:
+                if line.strip() == PLACEHOLDER:
+                    pad = line[: len(line) - len(line.lstrip())]
+                    mod_lines.append(f"{pad}{{")
+                    mod_lines += [f"{pad}{INDENT}{l}" for l in current]
+                    mod_lines.append(f"{pad}}}")
+                else:
+                    mod_lines.append(line)
+
+            # Todo el modificador en su propio bloque: aísla sus parámetros y locales
+            current = ["{"] + [INDENT + l for l in prelude + mod_lines] + ["}"]
+
+        # Cabecera, _res, el cuerpo ya envuelto y el return final
+        out: List[str] = [f"{self._header(node, public_name)} {{"]
+        if not is_void:
+            out.append(f"{INDENT}{self._c_ret_type(node)} _res = {self._zero(node)};")
+        out += [INDENT + l for l in current]
+        if not is_void:
+            out.append(f"{INDENT}return _res;")
+        out.append("}\n")
+        return out
+
     def _funct_decl(self, node: ir.FunctionDefinition) -> List[str]:
+        # Prototipos (y el struct de retorno) que van ANTES de las definiciones.
         contract = node.parent
         if node.kind != ir.enums.FunctionKind.FUNCTION:
             return []
         if not isinstance(contract, ir.ContractDefinition):
             return []
 
-        fname = f"{contract.name}_{node.name}"
-
+        public_name = f"{contract.name}_{node.name}"
         rets = node.return_parameters.parameters
         func_decl: List[str] = []
 
-        if len(rets) == 0:
-            ret_type = "void"
-        elif len(rets) == 1:
-            ret_type = c_type(rets[0].type_string)
-        else: 
-            ret_type = f"ret_{fname}"
+        # El struct de retorno se define UNA sola vez: cuerpo y envoltorio lo comparten
+        if len(rets) >= 2:
+            ret_type = self._c_ret_type(node)
             func_decl.append(f"typedef struct {ret_type} {{")
-            func_decl += [f"{INDENT}{c_type(r.type_string)} {self._ret_name(r, i)};"
-                    for i, r in enumerate(rets)]
+            func_decl += [
+                f"{INDENT}{c_type(r.type_string)} {self._ret_name(r, i)};"
+                for i, r in enumerate(rets)
+            ]
             func_decl.append(f"}} {ret_type};\n")
 
-        params = [f"{contract.name} *self"] + [self._decl(p) for p in node.parameters.parameters]
-        func_decl.append(f"{ret_type} {fname}({', '.join(params)});\n")
+        # Prototipo público (si hay modificadores, es el del envoltorio)
+        func_decl.append(f"{self._header(node, public_name)};\n")
+
+        # Con modificadores, el cuerpo vive aparte con sufijo _body
+        if self._has_modifier(node):
+            body_name = f"{public_name}_body"
+            func_decl.append(f"{self._header(node, body_name)};\n")
         return func_decl
 
     def print(self) -> None:
@@ -491,15 +631,17 @@ class SolidityToCPrinter(Printer):
                 lines.extend(self._funct_decl(fn))
             for fn in self._functions[id(contract)]:
                 lines.extend(self._tr_FunctionDefinition(fn))
- 
+
         output_dir = Path("output_c")
         output_dir.mkdir(parents=True, exist_ok=True)
         for sol_path, lines in self._code.items():
             c_file_path = output_dir / f"{sol_path.stem}.c"
             c_file_path.write_text("\n".join(lines), encoding="utf-8")
-            self.console.print(f"[green]Archivo generado con éxito:[/green] {c_file_path}")
+            self.console.print(
+                f"[green]Archivo generado con éxito:[/green] {c_file_path}"
+            )
 
     @printer.command(name="solidity-to-c")
     def cli(self) -> None:
-        # Define el nombre del comando: wake print solidity-to-c-visitor
+        # Define el nombre del comando: wake print solidity-to-c
         pass
