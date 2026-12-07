@@ -76,7 +76,8 @@ class SolidityToCPrinter(Printer):
         lines = self._code[node.file]
         lines.append("#include <stdint.h>")
         lines.append("#include <stdbool.h>")
-        lines.append("#include <stdio.h>\n")
+        lines.append("#include <stdio.h>")
+        lines.append("#include <assert.h>\n")
 
     def visit_contract_definition(self, node: ir.ContractDefinition):
         # Registra el contrato en _contracts.
@@ -339,15 +340,27 @@ class SolidityToCPrinter(Printer):
         return f"{l_txt} {node.operator.value} {r_txt}"
 
     def _tr_FunctionCall(self, node: ir.FunctionCall) -> str:
-        match node.kind:
-            case ir.enums.FunctionCallKind.FUNCTION_CALL:
-                # TODO: Tomar el caso en que la llamada a la funcion no sea dentro de una funcion
-                args = "self, " + ", ".join(
-                    self._txt(a) for a in node.arguments if a is not None
-                )
-                return f"{self._txt(node.expression)}({args})"
-            case _:
-                return "TODO"
+        if node.kind != ir.enums.FunctionCallKind.FUNCTION_CALL:
+            # TYPE_CONVERSION, STRUCT_CONSTRUCTOR_CALL: pendiente
+            return f"/* TODO {node.kind.value}: {node.source} */"
+
+        args = [self._txt(a) for a in node.arguments if a is not None]
+
+        # Funciones integradas: se distinguen por el tipo del callee
+        callee_type = node.expression.type
+        if isinstance(callee_type, ir.types.Function):
+            match callee_type.kind:
+                case ir.enums.FunctionTypeKind.ASSERT:
+                    return f"assert({args[0]})"
+
+        fn = node.function_called
+        if isinstance(fn, ir.FunctionDefinition) and isinstance(
+            node.expression, ir.Identifier
+        ):
+            return f"{self._txt(node.expression)}({', '.join(['self'] + args)})"
+
+        # Todo lo demás (externas, eventos, bajo nivel...): visible en el .c
+        return f"/* TODO llamada: {node.source} */"
 
     def _tr_TupleExpression(self, node: ir.TupleExpression) -> str:
         if node.is_inline_array:  # [1, 2, 3]
