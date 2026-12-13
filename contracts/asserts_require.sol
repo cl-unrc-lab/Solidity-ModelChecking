@@ -7,8 +7,8 @@ contract Boveda {
 
     function retirar(uint256 monto) external {
         // 1. REQUIRE: Validamos lo que pide el usuario. Es normal que alguien se equivoque.
-        // require(monto > 0, "El monto debe ser mayor a cero");
-        // require(saldos[msg.sender] >= monto, "Saldo insuficiente");
+        require(monto > 0, "El monto debe ser mayor a cero");
+        require(saldos[msg.sender] >= monto, "Saldo insuficiente");
 
         // Actualizamos el estado
         saldos[msg.sender] -= monto;
@@ -19,6 +19,6 @@ contract Boveda {
         assert(address(this).balance >= totalDepositado);
 
         (bool exito, ) = msg.sender.call{value: monto}("");
-        // require(exito, "Fallo la transferencia");
+        require(exito, "Fallo la transferencia");
     }
 }

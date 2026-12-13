@@ -194,7 +194,9 @@ class SolidityToCPrinter(Printer):
             return "{0}"
         return ""  # void: no hay valor
 
-    def _modifier_invocations(self, node: ir.FunctionDefinition) -> list:
+    def _modifier_invocations(
+        self, node: ir.FunctionDefinition
+    ) -> list[ir.ModifierInvocation]:
         # Solo modificadores reales (no constructores base)
         return [
             m
@@ -352,6 +354,8 @@ class SolidityToCPrinter(Printer):
             match callee_type.kind:
                 case ir.enums.FunctionTypeKind.ASSERT:
                     return f"assert({args[0]})"
+                case ir.enums.FunctionTypeKind.REQUIRE:
+                    return f"__CPROVER_assume({args[0]})"
 
         fn = node.function_called
         if isinstance(fn, ir.FunctionDefinition) and isinstance(
@@ -521,8 +525,11 @@ class SolidityToCPrinter(Printer):
     def _build_body(self, node: ir.FunctionDefinition, c_name: str) -> List[str]:
         rets = node.return_parameters.parameters
         ret_type = self._c_ret_type(node)
-        out: List[str] = [f"{self._header(node, c_name)} {{"]
+        out: List[str] = [f"{self._header(node, c_name)} "]
 
+        ensures = self._extract_precondition(node)
+        out.append("\n".join(ensures))
+        out.append("{")
         # Prólogo: retornos con nombre = locales con valor por defecto
         if len(rets) == 1 and rets[0].name:
             out.append(f"{INDENT}{ret_type} {rets[0].name} = {self._zero(node)};")
@@ -544,6 +551,89 @@ class SolidityToCPrinter(Printer):
 
         out.append("}\n")
         return out
+
+    def _extract_precondition(self, node: ir.FunctionDefinition):
+        ensures = []
+        if not node.implemented:
+            return ensures
+
+        # Obtener nombres de variables visibles(Parametros y variables de estado)
+        visible_vars = self._extract_visible_vars(node)
+
+        # 1. Revisar modifiers
+        for inv in self._modifier_invocations(node):
+            mdef = self._modifier_def(inv)
+            if mdef is not None and mdef.implemented:
+                ensures.extend(
+                    self._ensures_extraction(mdef.body.statements, visible_vars)
+                )
+
+        # 2. Revisar primeras sentencias del cuerpo de la funcion
+        ensures.extend(self._ensures_extraction(node.body.statements, visible_vars))
+        return ensures
+
+    def _extract_visible_vars(self, node: ir.FunctionDefinition) -> set[str]:
+        visible_vars: set[str] = set()
+
+        contract = node.parent
+
+        for state_var in contract.declared_variables:
+            visible_vars.add(state_var.name)
+
+        for param in node.parameters.parameters:
+            visible_vars.add(param.name)
+
+        return visible_vars
+
+    def _ensures_extraction(
+        self, statements: tuple[ir.StatementAbc, ...], visible_vars: set[str]
+    ) -> list[str]:
+        ensures = []
+
+        for statement in statements:
+            if not isinstance(statement, ir.ExpressionStatement):
+                break
+
+            expr = statement.expression
+            if not isinstance(expr, ir.FunctionCall):
+                break
+
+            callee_type = expr.expression.type
+            if not (
+                isinstance(callee_type, ir.types.Function)
+                and callee_type.kind == ir.enums.FunctionTypeKind.REQUIRE
+            ):
+                break
+
+            condition = expr.arguments[0]
+            if self._uses_only_visible_vars(condition, visible_vars):
+                cond_c = self._txt(condition)
+                ensures.append(f"__CPROVER_ensures({cond_c})")
+
+        return ensures
+
+    def _uses_only_visible_vars(
+        self, condition: ir.ExpressionAbc, visible_vars: set[str]
+    ) -> bool:
+        if isinstance(condition, ir.Literal):
+            return True
+        elif isinstance(condition, ir.Identifier):
+            return condition.name in visible_vars
+        elif isinstance(condition, ir.BinaryOperation):
+            return self._uses_only_visible_vars(
+                condition.left_expression, visible_vars
+            ) and self._uses_only_visible_vars(condition.right_expression, visible_vars)
+        elif isinstance(condition, ir.Conditional):
+            return (
+                self._uses_only_visible_vars(condition.condition, visible_vars)
+                and self._uses_only_visible_vars(
+                    condition.true_expression, visible_vars
+                )
+                and self._uses_only_visible_vars(
+                    condition.false_expression, visible_vars
+                )
+            )
+        return False
 
     def _build_wrapper(
         self, node: ir.FunctionDefinition, public_name: str, body_name: str
