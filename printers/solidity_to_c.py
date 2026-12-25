@@ -36,7 +36,12 @@ TYPE_MAP = {
 
 
 def c_type(sol_type: str) -> str:
-    return TYPE_MAP.get(sol_type, f"/* {sol_type} */ int64_t")
+    if sol_type in TYPE_MAP:
+        return TYPE_MAP[sol_type]
+    if sol_type.startswith("enum "):
+        # Mismo nombre que usa _tr_EnumDefinition: canonical_name con "." -> "_"
+        return sol_type[len("enum ") :].replace(".", "_")
+    return f"/* {sol_type} */ int64_t"
 
 
 def depth_of(node) -> int:
@@ -119,6 +124,9 @@ class SolidityToCPrinter(Printer):
         self._pending.append(node)
 
     def visit_placeholder_statement(self, node: ir.PlaceholderStatement):
+        self._pending.append(node)
+
+    def visit_struct_definition(self, node: ir.StructDefinition):
         self._pending.append(node)
 
     def visit_enum_definition(self, node: ir.EnumDefinition):
@@ -328,18 +336,31 @@ class SolidityToCPrinter(Printer):
     def _tr_PlaceholderStatement(self, node: ir.PlaceholderStatement) -> List[str]:
         return [PLACEHOLDER]
 
+    def _tr_StructDefinition(self, node: ir.StructDefinition) -> List[str]:
+        out = []
+
+        struct_name = self._canonical_name_c(node)
+        out.append(f"typedef struct {struct_name} {{")
+        for member in node.members:
+            out.append(
+                f"{INDENT}{c_type(member.type_string)} {self._canonical_name_c(member)};"
+            )
+        out.append(f"}} {struct_name};")
+
+        return out
+
     def _tr_EnumDefinition(self, node: ir.EnumDefinition) -> List[str]:
         out = []
 
-        enum_name = self._enum_c_name(node)
+        enum_name = self._canonical_name_c(node)
         out.append(f"typedef enum {enum_name} {{")
         for value in node.values:
-            out.append(f"{INDENT}{enum_name}_{value.name},")
+            out.append(f"{INDENT}{self._canonical_name_c(value)},")
         out.append(f"}} {enum_name};")
 
         return out
 
-    def _enum_c_name(self, node: ir.EnumDefinition) -> str:
+    def _canonical_name_c(self, node) -> str:
         return node.canonical_name.replace(".", "_")
 
     def _tr_Assignment(self, node: ir.Assignment) -> str:
@@ -746,15 +767,24 @@ class SolidityToCPrinter(Printer):
 
         enums = [n for n in self._pending if isinstance(n, ir.EnumDefinition)]
 
+        structs = [n for n in self._pending if isinstance(n, ir.StructDefinition)]
+
         for enum in enums:
             if isinstance(enum.parent, ir.SourceUnit):
                 self._code[enum.source_unit.file].extend(self._lines(enum))
+
+        for struct in structs:
+            if isinstance(struct.parent, ir.SourceUnit):
+                self._code[struct.source_unit.file].extend(self._lines(struct))
 
         for contract in self._contracts:
             lines = self._code[contract.source_unit.file]
             for enum in enums:
                 if enum.parent is contract:
                     lines.extend(self._lines(enum))
+            for struct in structs:
+                if struct.parent is contract:
+                    lines.extend(self._lines(struct))
             lines.extend(self._tr_ContractDefinition(contract))
             for fn in self._functions[id(contract)]:
                 lines.extend(self._funct_decl(fn))
