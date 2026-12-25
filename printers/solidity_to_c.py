@@ -121,6 +121,9 @@ class SolidityToCPrinter(Printer):
     def visit_placeholder_statement(self, node: ir.PlaceholderStatement):
         self._pending.append(node)
 
+    def visit_enum_definition(self, node: ir.EnumDefinition):
+        self._pending.append(node)
+
     def visit_break(self, node: ir.Break):
         self._pending.append(node)
 
@@ -324,6 +327,20 @@ class SolidityToCPrinter(Printer):
 
     def _tr_PlaceholderStatement(self, node: ir.PlaceholderStatement) -> List[str]:
         return [PLACEHOLDER]
+
+    def _tr_EnumDefinition(self, node: ir.EnumDefinition) -> List[str]:
+        out = []
+
+        enum_name = self._enum_c_name(node)
+        out.append(f"typedef enum {enum_name} {{")
+        for value in node.values:
+            out.append(f"{INDENT}{enum_name}_{value.name},")
+        out.append(f"}} {enum_name};")
+
+        return out
+
+    def _enum_c_name(self, node: ir.EnumDefinition) -> str:
+        return node.canonical_name.replace(".", "_")
 
     def _tr_Assignment(self, node: ir.Assignment) -> str:
         # Detectar asignación de tuplas: (a, b) = ...
@@ -727,8 +744,17 @@ class SolidityToCPrinter(Printer):
         for node in sorted(self._pending, key=depth_of, reverse=True):
             self._memo[id(node)] = getattr(self, f"_tr_{type(node).__name__}")(node)
 
+        enums = [n for n in self._pending if isinstance(n, ir.EnumDefinition)]
+
+        for enum in enums:
+            if isinstance(enum.parent, ir.SourceUnit):
+                self._code[enum.source_unit.file].extend(self._lines(enum))
+
         for contract in self._contracts:
             lines = self._code[contract.source_unit.file]
+            for enum in enums:
+                if enum.parent is contract:
+                    lines.extend(self._lines(enum))
             lines.extend(self._tr_ContractDefinition(contract))
             for fn in self._functions[id(contract)]:
                 lines.extend(self._funct_decl(fn))

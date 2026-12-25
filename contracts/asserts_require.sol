@@ -5,10 +5,16 @@ contract Boveda {
     mapping(address => uint256) public saldos;
     uint256 public totalDepositado;
 
-    function retirar(uint256 monto) external {
-        // 1. REQUIRE: Validamos lo que pide el usuario. Es normal que alguien se equivoque.
+    modifier transaccionValida(uint256 monto) {
         require(monto > 0, "El monto debe ser mayor a cero");
         require(saldos[msg.sender] >= monto, "Saldo insuficiente");
+        _;
+    }
+
+    function retirar(uint256 monto) external transaccionValida(monto) {
+        // 1. REQUIRE: Validamos lo que pide el usuario. Es normal que alguien se equivoque.
+        // require(monto > 0, "El monto debe ser mayor a cero");
+        // require(saldos[msg.sender] >= monto, "Saldo insuficiente");
 
         // Actualizamos el estado
         saldos[msg.sender] -= monto;
