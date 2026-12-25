@@ -14,7 +14,7 @@ struct SS {
 
 contract Structs {
     struct S {
-        uint a;
+        SS a;
         uint b;
     }
 }

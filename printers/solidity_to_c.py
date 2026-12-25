@@ -41,6 +41,8 @@ def c_type(sol_type: str) -> str:
     if sol_type.startswith("enum "):
         # Mismo nombre que usa _tr_EnumDefinition: canonical_name con "." -> "_"
         return sol_type[len("enum ") :].replace(".", "_")
+    if sol_type.startswith("struct "):
+        return sol_type[len("struct ") :].replace(".", "_")
     return f"/* {sol_type} */ int64_t"
 
 
