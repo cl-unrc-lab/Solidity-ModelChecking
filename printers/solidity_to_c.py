@@ -10,12 +10,15 @@ Idea general:
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List
 
 import wake.ir as ir
 from wake.printers import Printer, printer
+
+FIXED_ARRAY_RE = re.compile(r"^(.+)\[(\d+)\]$")
 
 INDENT = "  "
 PLACEHOLDER = "<<_>>"
@@ -34,16 +37,13 @@ TYPE_MAP = {
     "int256": "int64_t",
 }
 
-
-def c_type(sol_type: str) -> str:
-    if sol_type in TYPE_MAP:
-        return TYPE_MAP[sol_type]
-    if sol_type.startswith("enum "):
-        # Mismo nombre que usa _tr_EnumDefinition: canonical_name con "." -> "_"
-        return sol_type[len("enum ") :].replace(".", "_")
-    if sol_type.startswith("struct "):
-        return sol_type[len("struct ") :].replace(".", "_")
-    return f"/* {sol_type} */ int64_t"
+INCLUDES = [
+    "#include <stdint.h>",
+    "#include <stdbool.h>",
+    "#include <stdio.h>",
+    "#include <assert.h>",
+    '#include "../includes/generic_array.h"\n',
+]
 
 
 def depth_of(node) -> int:
@@ -69,22 +69,20 @@ class SolidityToCPrinter(Printer):
         #  - _memo: resultado de traducir cada nodo, clave id(nodo);
         #           expresiones -> str, sentencias -> List[str]
         self._code = defaultdict(list)
+        self._current_file: Path | None = None
         self._pending: List = []
         self._contracts: List[ir.ContractDefinition] = []
         self._functions: Dict[int, List[ir.FunctionDefinition]] = defaultdict(list)
         self._functions_sol_c: Dict[str, str] = {}
         self._functions_definition: List = []
         self._memo: Dict[int, object] = {}
+        self._type_decls: Dict[Path, Dict[str, None]] = defaultdict(dict)
 
     # ------------------------------------------------------------------
     # Fase 1: visit_* (solo registran)
     # ------------------------------------------------------------------
     def visit_source_unit(self, node: ir.SourceUnit):
-        lines = self._code[node.file]
-        lines.append("#include <stdint.h>")
-        lines.append("#include <stdbool.h>")
-        lines.append("#include <stdio.h>")
-        lines.append("#include <assert.h>\n")
+        self._code[node.file]
 
     def visit_contract_definition(self, node: ir.ContractDefinition):
         # Registra el contrato en _contracts.
@@ -173,8 +171,37 @@ class SolidityToCPrinter(Printer):
             id(node), [f"/* TODO stmt {type(node).__name__}: {node.source} */"]
         )
 
+    def _c_type(self, sol_type: str) -> str:
+        for suffix in (" memory", " storage ref", " storage pointer", " calldata"):
+            if sol_type.endswith(suffix):
+                sol_type = sol_type[: -len(suffix)]
+                break
+
+        if sol_type.endswith("[]"):
+            elem = self._c_type(sol_type[:-2])
+            self._type_decls[self._current_file][f"DEFINE_GENERIC_ARRAY({elem})"] = None
+            return f"{elem}_Array"
+
+        m = FIXED_ARRAY_RE.match(sol_type)
+        if m:
+            elem = self._c_type(m.group(1))
+            size = m.group(2)
+            self._type_decls[self._current_file][
+                f"DEFINE_FIXED_ARRAY({elem}, {size})"
+            ] = None
+            return f"{elem}_Fixed_{size}"
+
+        if sol_type in TYPE_MAP:
+            return TYPE_MAP[sol_type]
+        if sol_type.startswith("enum "):
+            return sol_type[len("enum ") :].replace(".", "_")
+        if sol_type.startswith("struct "):
+            return sol_type[len("struct ") :].replace(".", "_")
+
+        return f"/* {sol_type} */ int64_t"
+
     def _decl(self, v: ir.VariableDeclaration) -> str:
-        return f"{c_type(v.type_string)} {v.name}"
+        return f"{self._c_type(v.type_string)} {v.name}"
 
     def _return_owner(self, v: ir.VariableDeclaration):
         plist = v.parent
@@ -196,7 +223,7 @@ class SolidityToCPrinter(Printer):
         if len(rets) == 0:
             return "void"
         if len(rets) == 1:
-            return c_type(rets[0].type_string)
+            return self._c_type(rets[0].type_string)
         return f"ret_{node.parent.name}_{node.name}"
 
     def _zero(self, node: ir.FunctionDefinition) -> str:
@@ -228,7 +255,7 @@ class SolidityToCPrinter(Printer):
         return f"_mod_{mod_name}_{param_name}"
 
     def _param_decl(self, p: ir.VariableDeclaration, i: int) -> str:
-        return f"{c_type(p.type_string)} {p.name or f'_p{i}'}"
+        return f"{self._c_type(p.type_string)} {p.name or f'_p{i}'}"
 
     def _header(self, node: ir.FunctionDefinition, c_name: str) -> str:
         contract = node.parent
@@ -276,7 +303,7 @@ class SolidityToCPrinter(Printer):
                 if t is None:
                     body.append(f"(void)({self._txt(src)});")  # se evalúa, no se guarda
                 else:
-                    body.append(f"{c_type(t[1])} _t{i} = {self._txt(src)};")
+                    body.append(f"{self._c_type(t[1])} _t{i} = {self._txt(src)};")
             for i, t in enumerate(targets):
                 if t is not None:
                     body.append(f"{t[0]} = _t{i};")
@@ -345,9 +372,9 @@ class SolidityToCPrinter(Printer):
         out.append(f"typedef struct {struct_name} {{")
         for member in node.members:
             out.append(
-                f"{INDENT}{c_type(member.type_string)} {self._canonical_name_c(member)};"
+                f"{INDENT}{self._c_type(member.type_string)} {self._canonical_name_c(member)};"
             )
-        out.append(f"}} {struct_name};")
+        out.append(f"}} {struct_name};\n")
 
         return out
 
@@ -358,7 +385,7 @@ class SolidityToCPrinter(Printer):
         out.append(f"typedef enum {enum_name} {{")
         for value in node.values:
             out.append(f"{INDENT}{self._canonical_name_c(value)},")
-        out.append(f"}} {enum_name};")
+        out.append(f"}} {enum_name};\n")
 
         return out
 
@@ -700,7 +727,7 @@ class SolidityToCPrinter(Printer):
             # inv.arguments es Optional: sin paréntesis (onlyOwner) puede ser None.
             args = inv.arguments or ()
             prelude = [
-                f"{c_type(p.type_string)} {self._mod_param_name(mdef.name, p.name)} = {self._txt(a)};"
+                f"{self._c_type(p.type_string)} {self._mod_param_name(mdef.name, p.name)} = {self._txt(a)};"
                 for p, a in zip(mdef.parameters.parameters, args)
             ]
 
@@ -747,7 +774,7 @@ class SolidityToCPrinter(Printer):
             ret_type = self._c_ret_type(node)
             func_decl.append(f"typedef struct {ret_type} {{")
             func_decl += [
-                f"{INDENT}{c_type(r.type_string)} {self._ret_name(r, i)};"
+                f"{INDENT}{self._c_type(r.type_string)} {self._ret_name(r, i)};"
                 for i, r in enumerate(rets)
             ]
             func_decl.append(f"}} {ret_type};\n")
@@ -765,6 +792,7 @@ class SolidityToCPrinter(Printer):
         # Fase 2: de más profundo a menos profundo
 
         for node in sorted(self._pending, key=depth_of, reverse=True):
+            self._current_file = node.source_unit.file
             self._memo[id(node)] = getattr(self, f"_tr_{type(node).__name__}")(node)
 
         enums = [n for n in self._pending if isinstance(n, ir.EnumDefinition)]
@@ -780,6 +808,7 @@ class SolidityToCPrinter(Printer):
                 self._code[struct.source_unit.file].extend(self._lines(struct))
 
         for contract in self._contracts:
+            self._current_file = contract.source_unit.file
             lines = self._code[contract.source_unit.file]
             for enum in enums:
                 if enum.parent is contract:
@@ -796,8 +825,10 @@ class SolidityToCPrinter(Printer):
         output_dir = Path("output_c")
         output_dir.mkdir(parents=True, exist_ok=True)
         for sol_path, lines in self._code.items():
+            macros = list(self._type_decls[sol_path])
+            full_code = INCLUDES + macros + ([""] if macros else []) + lines
             c_file_path = output_dir / f"{sol_path.stem}.c"
-            c_file_path.write_text("\n".join(lines), encoding="utf-8")
+            c_file_path.write_text("\n".join(full_code), encoding="utf-8")
             self.console.print(
                 f"[green]Archivo generado con éxito:[/green] {c_file_path}"
             )
