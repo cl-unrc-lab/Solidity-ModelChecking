@@ -201,7 +201,8 @@ class SolidityToCPrinter(Printer):
         return f"/* {sol_type} */ int64_t"
 
     def _decl(self, v: ir.VariableDeclaration) -> str:
-        return f"{self._c_type(v.type_string)} {v.name}"
+        ptr = "*" if self._is_ptr_c(v) else ""
+        return f"{self._c_type(v.type_string)} {ptr}{v.name}"
 
     def _return_owner(self, v: ir.VariableDeclaration):
         plist = v.parent
@@ -255,7 +256,8 @@ class SolidityToCPrinter(Printer):
         return f"_mod_{mod_name}_{param_name}"
 
     def _param_decl(self, p: ir.VariableDeclaration, i: int) -> str:
-        return f"{self._c_type(p.type_string)} {p.name or f'_p{i}'}"
+        ptr = "*" if self._is_ptr_c(p) else ""
+        return f"{self._c_type(p.type_string)} {ptr}{p.name or f'_p{i}'}"
 
     def _header(self, node: ir.FunctionDefinition, c_name: str) -> str:
         contract = node.parent
@@ -278,11 +280,16 @@ class SolidityToCPrinter(Printer):
         return False
 
     def _tuple_assign(self, assign: ir.Assignment) -> List[str]:
-        # (a, , c) = ...   -> destinos: (texto_c, type_string) o None por cada hueco
-        targets = [
-            None if c is None else (self._txt(c), c.type_string)
-            for c in assign.left_expression.components
-        ]
+        targets = []
+        for c in assign.left_expression.components:
+            if c is None:
+                targets.append(None)
+            elif isinstance(c, ir.Identifier) and self._ptr_c(c):
+                # Reapunta un puntero local storage
+                targets.append((self._txt(c), c.type_string, True))
+            else:
+                # Copia al destino (estado, memory, o slot como mat[0])
+                targets.append((self._as_val(c), c.type_string, False))
         return self._tuple_distribute(targets, assign.right_expression, assign.source)
 
     def _tuple_distribute(self, targets, rgt, source: str) -> List[str]:
@@ -303,7 +310,13 @@ class SolidityToCPrinter(Printer):
                 if t is None:
                     body.append(f"(void)({self._txt(src)});")  # se evalúa, no se guarda
                 else:
-                    body.append(f"{self._c_type(t[1])} _t{i} = {self._txt(src)};")
+                    _, typ, wants_ptr = t
+                    if wants_ptr:
+                        body.append(
+                            f"{self._c_type(typ)} *_t{i} = {self._as_ptr(src)};"
+                        )
+                    else:
+                        body.append(f"{self._c_type(typ)} _t{i} = {self._as_val(src)};")
             for i, t in enumerate(targets):
                 if t is not None:
                     body.append(f"{t[0]} = _t{i};")
@@ -328,12 +341,17 @@ class SolidityToCPrinter(Printer):
 
             fname = f"{fn.parent.name}_{fn.name}"  # igual que en _tr_FunctionDefinition
             ret_type = self._c_ret_type(fn)
-            args = ", ".join(["self"] + [self._txt(a) for a in rgt.arguments])
+            args = ", ".join(["self"] + self._ret_args(fn, rgt))
 
             body = [f"{ret_type} _r = {fname}({args});"]
             for i, (t, r) in enumerate(zip(targets, rets)):
                 if t is not None:
-                    body.append(f"{t[0]} = _r.{self._ret_name(r, i)};")
+                    var, _, wants_ptr = t
+                    field = f"_r.{self._ret_name(r, i)}"
+                    if not wants_ptr and self._is_ptr_c(r):
+                        body.append(f"{var} = *({field});")
+                    else:
+                        body.append(f"{var} = {field};")
             return ["{"] + [INDENT + l for l in body] + ["}"]
 
         return [f"/* TODO tupla: {source} */"]
@@ -392,6 +410,56 @@ class SolidityToCPrinter(Printer):
     def _canonical_name_c(self, node) -> str:
         return node.canonical_name.replace(".", "_")
 
+    def _is_ptr_c(self, node: ir.VariableDeclaration) -> bool:
+        return (
+            not node.is_state_variable
+            and node.data_location == ir.enums.DataLocation.STORAGE
+        )
+
+    def _ptr_c(self, node: ir.ExpressionAbc):
+        if (
+            isinstance(node, ir.TupleExpression)
+            and len(node.components) == 1
+            and not node.is_inline_array
+            and node.components[0] is not None
+        ):
+            return self._ptr_c(node.components[0])
+
+        if isinstance(node, ir.Identifier):
+            ref = node.referenced_declaration
+            if isinstance(ref, ir.VariableDeclaration):
+                return self._is_ptr_c(ref)
+
+        if isinstance(node, ir.FunctionCall):
+            fn = node.function_called
+            ret = (
+                fn.return_parameters.parameters
+                if isinstance(fn, ir.FunctionDefinition)
+                else None
+            )
+            if ret and len(ret) == 1:
+                return self._is_ptr_c(ret[0])
+
+        return False
+
+    def _as_ptr(self, node: ir.ExpressionAbc) -> str:
+        txt = self._txt(node)
+        return txt if self._ptr_c(node) else f"&({txt})"
+
+    def _as_val(self, node: ir.ExpressionAbc) -> str:
+        txt = self._txt(node)
+        return f"(*({txt}))" if self._ptr_c(node) else txt
+
+    def _ret_args(self, fn: ir.FunctionDefinition, call: ir.FunctionCall):
+        args = []
+        for param, arg in zip(fn.parameters.parameters, call.arguments):
+            if self._is_ptr_c(param):
+                args.append(self._as_ptr(arg))
+            else:
+                args.append(self._as_val(arg))
+
+        return args
+
     def _tr_Assignment(self, node: ir.Assignment) -> str:
         # Detectar asignación de tuplas: (a, b) = ...
         left = node.left_expression
@@ -404,30 +472,30 @@ class SolidityToCPrinter(Printer):
                 f"/* TODO asignación de tupla fuera de una sentencia: {node.source} */"
             )
 
-        l_txt = self._txt(left)
-        r_txt = self._txt(right)
-        return f"{l_txt} {node.operator.value} {r_txt}"
+        if isinstance(left, ir.Identifier) and self._ptr_c(left):
+            return f"{self._txt(left)} {node.operator.value} {self._as_ptr(right)}"
+        else:
+            return f"{self._as_val(left)} {node.operator.value} {self._as_val(right)}"
 
     def _tr_FunctionCall(self, node: ir.FunctionCall) -> str:
         if node.kind != ir.enums.FunctionCallKind.FUNCTION_CALL:
             # TYPE_CONVERSION, STRUCT_CONSTRUCTOR_CALL: pendiente
             return f"/* TODO {node.kind.value}: {node.source} */"
 
-        args = [self._txt(a) for a in node.arguments if a is not None]
-
         # Funciones integradas: se distinguen por el tipo del callee
         callee_type = node.expression.type
         if isinstance(callee_type, ir.types.Function):
             match callee_type.kind:
                 case ir.enums.FunctionTypeKind.ASSERT:
-                    return f"assert({args[0]})"
+                    return f"assert({self._as_val(node.arguments[0])})"
                 case ir.enums.FunctionTypeKind.REQUIRE:
-                    return f"__CPROVER_assume({args[0]})"
+                    return f"__CPROVER_assume({self._as_val(node.arguments[0])})"
 
         fn = node.function_called
         if isinstance(fn, ir.FunctionDefinition) and isinstance(
             node.expression, ir.Identifier
         ):
+            args = self._ret_args(fn, node)
             return f"{self._txt(node.expression)}({', '.join(['self'] + args)})"
 
         # Todo lo demás (externas, eventos, bajo nivel...): visible en el .c
@@ -474,14 +542,17 @@ class SolidityToCPrinter(Printer):
         if len(node.declarations) == 1 and decls:
             line = self._decl(decls[0])
             if node.initial_value is not None:
-                line += f" = {self._txt(node.initial_value)}"
+                if self._is_ptr_c(decls[0]):
+                    line += f" = {self._as_ptr(node.initial_value)}"
+                else:
+                    line += f" = {self._as_val(node.initial_value)}"
             return [line + ";"]
         # Tupla: se declaran todas las variables (las dejamos visibles después) y el
         # reparto va en un bloque { } aparte, que solo aísla los temporales.
         out = [f"{self._decl(d)};" for d in decls]
         if node.initial_value is not None:
             targets = [
-                None if d is None else (d.name, d.type_string)
+                None if d is None else (d.name, d.type_string, self._is_ptr_c(d))
                 for d in node.declarations
             ]
             out += self._tuple_distribute(targets, node.initial_value, node.source)
@@ -508,11 +579,13 @@ class SolidityToCPrinter(Printer):
             return [f"return {self._txt(node.expression)};"]
 
         exprs = node.expression.components  # "return (a, b);"
-        fields = ", ".join(
-            f".{self._ret_name(r, i)} = {self._txt(e)}"
-            for i, (r, e) in enumerate(zip(rets, exprs))
-        )
-        return [f"return ({ret_type}){{ {fields} }};"]
+        fields = []
+        for i, (r, e) in enumerate(zip(rets, exprs)):
+            if self._is_ptr_c(r):
+                fields.append(f".{self._ret_name(r, i)} = {self._as_ptr(e)}")
+            else:
+                fields.append(f".{self._ret_name(r, i)} = {self._as_val(e)}")
+        return [f"return ({ret_type}){{ {', '.join(fields)} }};"]
 
     def _tr_IfStatement(self, node: ir.IfStatement) -> List[str]:
         out: List[str] = [f"if ({self._txt(node.condition)}) {{"]
@@ -773,10 +846,15 @@ class SolidityToCPrinter(Printer):
         if len(rets) >= 2:
             ret_type = self._c_ret_type(node)
             func_decl.append(f"typedef struct {ret_type} {{")
-            func_decl += [
-                f"{INDENT}{self._c_type(r.type_string)} {self._ret_name(r, i)};"
-                for i, r in enumerate(rets)
-            ]
+            for i, r in enumerate(rets):
+                if self._is_ptr_c(r):
+                    func_decl.append(
+                        f"{INDENT}{self._c_type(r.type_string)} *{self._ret_name(r, i)};"
+                    )
+                else:
+                    func_decl.append(
+                        f"{INDENT}{self._c_type(r.type_string)} {self._ret_name(r, i)};"
+                    )
             func_decl.append(f"}} {ret_type};\n")
 
         # Prototipo público (si hay modificadores, es el del envoltorio)
